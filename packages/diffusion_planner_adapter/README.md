@@ -26,14 +26,17 @@ environment first, for example `source /opt/ros/humble/setup.bash` on Humble.
 If the 1.0 SDK is already installed, set `t4scene_prefix` to its install
 prefix and continue to the adapter build. To install the SDK from source, run
 the following from the DP2 repository root. This step requires the Protobuf
-compiler and C++ development library. The commands pin the T4Scene 1.0.0 release
-candidate ([tier4/T4Scene#51](https://github.com/tier4/T4Scene/pull/51)). When the
-`v1.0.0` tag exists, use it instead of the commit.
+compiler and C++ development library. Source builds also need Python 3 with
+PyYAML to generate the SDK's label header.
+Install PyYAML in the interpreter CMake selects. When using Ubuntu's `python3-yaml`
+package, select the system interpreter with `-DPython3_EXECUTABLE=/usr/bin/python3`
+if an active virtual environment would otherwise be selected.
+The commands use the released T4Scene `v1.0.0` SDK.
 
 ```sh
 mkdir -p build
 git clone https://github.com/tier4/T4Scene.git build/T4Scene
-git -C build/T4Scene checkout e3ce2472f9454bc8df68f374a8bae9d14bee141c
+git -C build/T4Scene checkout v1.0.0
 t4scene_prefix="$PWD/build/t4scene-install"
 cmake -S build/T4Scene/t4scene -B build/t4scene \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$t4scene_prefix"
@@ -94,7 +97,7 @@ For standalone evaluation, activate your Python environment and install
 T4Scene 1.0 with its Lanelet2 bindings:
 
 ```sh
-python -m pip install 't4scene[maps] @ git+https://github.com/tier4/T4Scene.git@e3ce2472f9454bc8df68f374a8bae9d14bee141c' 'pybind11>=2.12'
+python -m pip install 't4scene[maps] @ git+https://github.com/tier4/T4Scene.git@v1.0.0' 'pybind11>=2.12'
 ```
 
 ### Install the Python binding
@@ -119,21 +122,25 @@ sampling profile from Python.
 
 ### Convert a saved window
 
-For maps with Autoware regulatory elements, register those types in native
-Lanelet2 once per reader process before creating its first `SceneInputBuilder`.
-In a ROS environment, import
-`autoware_lanelet2_extension_python.regulatory_elements`. When using the
-`simple-lanelet2` Python wheel, load the compatible native extension with
-`ctypes` in each worker that reads Autoware maps.
+For maps with Autoware regulatory elements, register those types once per reader
+process before decoding the map resource. With ROS Lanelet2 bindings, import
+`autoware_lanelet2_extension_python.regulatory_elements`.
+
+The `simple-lanelet2` Python wheel and the C++ adapter have separate Lanelet2
+registries. Register the SDK's Python types before `MapResourceStore.register()`,
+and load the compatible native extension before creating `SceneInputBuilder`:
 
 ```python
 import ctypes
 
+from t4scene.autoware import register_regulatory_elements
+
+register_regulatory_elements()
 autoware_map_extension = ctypes.CDLL("libautoware_lanelet2_extension_lib.so")
 ```
 
-Keep the library loaded for the worker's lifetime. Maps that use only standard
-Lanelet2 elements can use the binding directly.
+Keep the native library loaded for the worker's lifetime. Maps that use only
+standard Lanelet2 elements need neither registration step.
 
 To convert a saved window, run the following Python script with the window's
 Scene Protobuf as its first argument and its MapResource Protobuf as its second.
@@ -166,21 +173,36 @@ also show how to construct a map and window in memory. For an ONNX sampler,
 `denormalize_trajectory()` restores the predicted positions in metres and
 normalizes the heading vectors.
 
+When the dataset reader exposes the stored `LANELET2_OSM` resource that belongs
+to the loaded geometry, pass it to `SceneInputBuilder(scene.map, map_resource=resource)`.
+The builder verifies the resource digest and uses its bytes to create the native
+context. It does not compare the resource with the geometry, so the caller supplies
+both from the same map entry.
+
+Use `builder.build_batch(windows, normalize=True)` to process several windows that share this
+map. It returns one result per window in input order. The native converter
+assembles the batch with the Python GIL released.
+
 The installed Python binding reports the checkout commit selected at CMake
 configuration as `BUILD_REVISION`. Builds from source archives report `unknown`.
 
-Set `validate=False` only for windows that have already passed SDK scene
-validation. It skips Python validation before encoding. The native Protobuf
-decoder still validates the decoded Scene, and the converter checks the model
-input requirements.
+Each column is copied into the native converter. Columns may be NumPy arrays,
+masked arrays, or anything else `numpy.asarray` accepts. This includes CPU Torch
+tensors of a NumPy dtype, but not tensors that require grad or use `bfloat16`:
+call `detach()` or convert the dtype first. As in the SDK encoder, a column of
+another dtype is cast only when the cast is exact, and masked elements are stored
+as zero. Other values raise `ValueError`.
 
-A Python call encodes the Scene to Protobuf and the native side decodes it, so
-validation and encoding dominate its cost. For a synthetic window with 50
-tracked boxes on 31 rows (a 155 KiB message, one CPU core), SDK validation and
-encoding take about 12 ms, `validate=False` about 2 ms, and native decoding plus
-tensor building about 1.4 ms. Callers that build many windows should validate
-once and pass `validate=False`. C++ callers that already hold a Scene skip the
-encoding.
+The native side reads only the fields that the converter or the SDK's C++
+validation uses: the timestamps, current index, goal and registration, ego,
+annotations, traffic lights, routes and map metadata. It validates every window
+it reads with the SDK's C++ validation, and the converter checks the model input
+requirements. A malformed window raises `ValueError`. Fields that it does not
+read, such as `start_poses_3d`, are neither copied nor checked.
+
+`build_batch` holds a native copy of every window and all of their tensors until
+it returns, so its memory use grows with the batch size. Bound the number of
+windows in one call.
 
 At startup, T4Scene can leave the oldest history rows masked. The adapter fills
 each ego input field's missing prefix with its earliest valid value from the
@@ -190,7 +212,7 @@ observation rejects the window. Reported Unknown indicators and hazards use the 
 Unknown class. Training also requires odometry coverage through the last future
 row.
 
-The adapter requires an explicit `scene.map.has_elevation` flag. Set it to
+The adapter requires an explicit `scene.map.has_elevation` flag and rejects `None`. Set it to
 `false` for planar maps, which use ego position and heading in XY. Set it to
 `true` for 3D maps, which use the full pose and same-level filtering for lane
 geometry, intersection areas, stop lines and road borders. Planar maps accept a
