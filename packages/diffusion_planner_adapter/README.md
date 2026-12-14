@@ -96,21 +96,40 @@ A plain `uv sync` leaves it out and uninstalls it. When CMake does not find the
 T4Scene 1.0 C++ SDK, the build fetches it and bundles its libraries, so no
 separate SDK install or `LD_LIBRARY_PATH` is needed. An installed SDK must be
 built with `-DT4SCENE_WITH_MAPS=ON` and stay loadable at run time. pybind11 2.12
-or later is likewise used when found and fetched otherwise. The other C++
-dependencies listed above, the Protobuf compiler and C++ library, and OpenSSL
-must be installed on the system. Make Lanelet2 findable by CMake first, for
-example by sourcing a ROS environment; the extension remembers that Lanelet2
-location at run time.
+or later is likewise used when found and fetched otherwise.
+
+ROS is not required. When CMake finds an installed Lanelet2 (`lanelet2_io`), for
+example from a sourced ROS environment, the build links it and the extension
+remembers that location at run time. Otherwise the build fetches pinned sources of
+Lanelet2 1.2.3 and autoware_lanelet2_extension 1.2.0, compiles the Lanelet2 core and IO
+and the Autoware regulatory element types without ROS
+([`cmake/lanelet2.cmake`](cmake/lanelet2.cmake)), and ships them next to the extension
+with their licenses. A two-line patch
+([`cmake/lanelet2_io_std_filesystem.patch`](cmake/lanelet2_io_std_filesystem.patch))
+makes the Lanelet2 IO use `std::filesystem` instead of Boost.Filesystem.
+
+Boost headers, Protobuf, tl-expected, Eigen3, xtensor, xtl and pugixml are likewise used
+when found and built from pinned sources otherwise
+([`cmake/uv_build.cmake`](cmake/uv_build.cmake)), as is GTest for the C++ tests. The
+configure step prints which dependencies it built from source. Only a C++17 compiler,
+CMake, Git and OpenSSL must be installed on the system; uv provides Python with its
+development headers. On Ubuntu:
 
 ```sh
-source /opt/ros/humble/setup.bash
+sudo apt install build-essential cmake git libssl-dev
 uv sync --extra adapter
 ```
+
+The fetched Lanelet2 also supports the binary `.bin` map format, which T4Scene's C++
+API can select as the `LANELET2_BIN` map encoding, when CMake finds Boost.Serialization
+(`libboost-serialization-dev`). Without it the build only supports OSM maps, the
+default encoding and the only one the Python binding uses, and configure prints a note.
 
 `uv sync --extra adapter` rebuilds the binding when its C++ sources or the
 checked-out commit change. The CMake build is kept in `packages/diffusion_planner_adapter/build`,
 where `compile_commands.json` is linked for clangd. Fetched sources stay in that
-build directory and are reused. Delete it to pick up a newly installed SDK.
+build directory and are reused. Delete it to pick up a newly installed SDK or to
+switch between a ROS and the fetched Lanelet2.
 
 ### Build with CMake
 
@@ -153,7 +172,9 @@ process before decoding the map resource. With ROS Lanelet2 bindings, import
 
 The `simple-lanelet2` Python wheel and the C++ adapter have separate Lanelet2
 registries. Register the SDK's Python types before `MapResourceStore.register()`,
-and load the compatible native extension before creating `SceneInputBuilder`:
+and, with a ROS Lanelet2 build, load the compatible native extension before creating
+`SceneInputBuilder`. A build with the fetched Lanelet2 registers the Autoware types
+natively by itself, so skip the `ctypes` line there:
 
 ```python
 import ctypes
